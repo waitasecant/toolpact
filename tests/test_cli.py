@@ -247,3 +247,91 @@ def test_list_empty(lf, monkeypatch, capsys):
 def test_accept_not_found(lf, monkeypatch, capsys):
     run(["accept", "missing", "--lockfile", str(lf)], monkeypatch)
     assert "not found" in capsys.readouterr().out
+
+
+# check --import: compare the current code with the lockfile (the CI path)
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    """A temp project dir as the working directory, with sys.path restored afterwards."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    return tmp_path
+
+
+def _lock_v1(project):
+    """Write a lockfile as if search(query: str) had been imported locally."""
+
+    def search(query: str) -> list[str]:
+        """Search."""
+
+    pact(search, lockfile=project / "toolpact.lock")
+
+
+def _module(project, name, body):
+    (project / f"{name}.py").write_text("from toolpact import pact\n\n" + body)
+    sys.modules.pop(name, None)
+
+
+def test_check_import_unchanged(project, monkeypatch, capsys):
+    _lock_v1(project)
+    _module(
+        project,
+        "tools_same",
+        '@pact\ndef search(query: str) -> list[str]:\n    """Search."""\n',
+    )
+    code = run(["check", "--import", "tools_same"], monkeypatch)
+    assert code == 0
+    assert "unchanged" in capsys.readouterr().out
+
+
+def test_check_import_catches_rename_without_prior_import(project, monkeypatch, capsys):
+    _lock_v1(project)
+    before = (project / "toolpact.lock").read_text()
+    _module(
+        project,
+        "tools_renamed",
+        '@pact\ndef search(search_query: str) -> list[str]:\n    """Search."""\n\n'
+        '@pact\ndef other(x: int) -> int:\n    """Other."""\n',
+    )
+    code = run(["check", "--import", "tools_renamed"], monkeypatch)
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "SCHEMA CHANGED (BREAKING)" in out and "parameter removed: query" in out
+    assert "other" in out and "NEW" in out  # import continued past the changed tool
+    assert (project / "toolpact.lock").read_text() == before  # check is read-only
+
+
+def test_check_import_allows_non_breaking_with_breaking_only(
+    project, monkeypatch, capsys
+):
+    _lock_v1(project)
+    _module(
+        project,
+        "tools_optional",
+        "@pact(breaking_only=True)\n"
+        'def search(query: str, limit: int = 5) -> list[str]:\n    """Search."""\n',
+    )
+    code = run(["check", "--import", "tools_optional"], monkeypatch)
+    assert code == 0
+    assert "allowed by breaking_only" in capsys.readouterr().out
+
+
+def test_check_import_reports_lockfile_entries_missing_from_code(
+    project, monkeypatch, capsys
+):
+    _lock_v1(project)
+    _module(project, "tools_empty", '@pact\ndef other(x: int) -> int:\n    """O."""\n')
+    run(["check", "--import", "tools_empty"], monkeypatch)
+    assert "search" in capsys.readouterr().out.split("not in the imported")[0]
+
+
+def test_check_import_error_fails(project, monkeypatch, capsys):
+    code = run(["check", "--import", "no_such_module_xyz"], monkeypatch)
+    assert code == 1
+    assert "could not import" in capsys.readouterr().out
+
+
+def test_check_without_import_explains_its_limits(lf, monkeypatch, capsys):
+    pact(lambda q: q, lockfile=lf)
+    run(["check", "--lockfile", str(lf)], monkeypatch)
+    assert "--import" in capsys.readouterr().out

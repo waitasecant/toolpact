@@ -1,5 +1,7 @@
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypeVar, overload
@@ -10,6 +12,30 @@ from .lock import LOCKFILE, LockFile
 from .schema import generate_schema
 
 F = TypeVar("F", bound=Callable[..., Any])
+
+
+@dataclass
+class Registered:
+    fn: Callable[..., Any]
+    lockfile: Path  # resolved when the decorator ran
+    breaking_only: bool
+
+
+# Every function decorated with @pact in this process, so `toolpact check --import` can
+# compare the current code with the lockfile without relying on import-time side effects.
+_registry: list[Registered] = []
+_collect_only = False
+
+
+@contextmanager
+def collecting() -> Iterator[list[Registered]]:
+    """Import tool modules without checking or writing the lockfile; yields the registry."""
+    global _collect_only
+    previous, _collect_only = _collect_only, True
+    try:
+        yield _registry
+    finally:
+        _collect_only = previous
 
 
 class PactChanged(Exception):
@@ -57,6 +83,10 @@ def pact(
         return lambda f: pact(
             f, breaking_only=breaking_only, lockfile=lockfile, mode=mode
         )
+
+    _registry.append(Registered(fn, Path(lockfile).resolve(), breaking_only))
+    if _collect_only:
+        return fn
 
     if mode == "lazy":
         return _lazy_wrap(fn, breaking_only, lockfile)

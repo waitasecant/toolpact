@@ -1,11 +1,16 @@
 import argparse
+import importlib
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .diff import compute_diff
+from .guard import collecting
+from .hash import schema_hash
 from .lock import LOCKFILE, LockFile
+from .schema import generate_schema
 
 
 def main():
@@ -14,6 +19,15 @@ def main():
 
     p = sub.add_parser("check")
     p.add_argument("--lockfile", default=None)
+    p.add_argument(
+        "--import",
+        dest="modules",
+        action="append",
+        default=[],
+        metavar="MODULE",
+        help="import MODULE (repeatable) and compare its @pact functions with the "
+        "lockfile; without it, only changes recorded by earlier imports are shown",
+    )
 
     p = sub.add_parser("diff")
     p.add_argument("fn", nargs="?")
@@ -35,7 +49,10 @@ def main():
     lf = Path(args.lockfile) if getattr(args, "lockfile", None) else LOCKFILE
 
     if args.cmd == "check":
-        _check(lf)
+        if args.modules:
+            _check_imported(lf, args.modules)
+        else:
+            _check(lf)
     elif args.cmd == "diff":
         _diff(lf, args.fn)
     elif args.cmd == "accept":
@@ -75,6 +92,84 @@ def _check(lf: Path):
     if changed:
         print(
             f"\n{len(changed)} function(s) have schema changes. Run 'toolpact diff' to review."
+        )
+        sys.exit(1)
+
+    print("\nAll schemas match.")
+    print(
+        "note: without --import, check only sees changes recorded when your code was "
+        "imported. In CI use: toolpact check --import your_package.tools"
+    )
+    sys.exit(0)
+
+
+def _check_imported(lf: Path, modules: list[str]):
+    """Import *modules*, then compare each @pact function's current schema with *lf*.
+
+    Read-only: the lockfile is never written, and import-time checks are suspended so
+    one changed tool doesn't stop the rest of a module from loading.
+    """
+    if os.getcwd() not in sys.path:
+        sys.path.insert(
+            0, os.getcwd()
+        )  # console scripts don't put the project on sys.path
+
+    with collecting() as registry:
+        start = len(registry)
+        for module in modules:
+            try:
+                importlib.import_module(module)
+            except Exception as e:
+                print(f"toolpact: could not import {module!r}: {type(e).__name__}: {e}")
+                sys.exit(1)
+        target = lf.resolve()
+        found = [r for r in registry[start:] if r.lockfile == target]
+
+    stored = LockFile(lf).read().get("functions", {})
+    print(
+        f"toolpact: checking {len(found)} function(s) from {', '.join(modules)} against {lf}\n"
+    )
+
+    failed = []
+    seen = set()
+    for reg in found:
+        name = reg.fn.__name__
+        seen.add(name)
+        schema = generate_schema(reg.fn)
+        entry = stored.get(name)
+        if entry is None:
+            print(
+                f"  x  {name:<20} NEW (not in {lf}; import it locally once and commit the lockfile)"
+            )
+            failed.append(name)
+            continue
+        if entry["hash"] == schema_hash(schema):
+            print(f"  v  {name:<20} unchanged")
+            continue
+        diff = compute_diff(entry["schema"], schema)
+        if reg.breaking_only and not diff.is_breaking:
+            print(
+                f"  ~  {name:<20} changed (non-breaking, allowed by breaking_only=True)"
+            )
+            continue
+        label = "BREAKING" if diff.is_breaking else "non-breaking"
+        print(f"  x  {name:<20} SCHEMA CHANGED ({label})")
+        print(diff.pretty())
+        failed.append(name)
+
+    for name in sorted(set(stored) - seen):
+        print(
+            f"  ?  {name:<20} in the lockfile but not in the imported modules (removed?)"
+        )
+
+    if not found:
+        print(
+            f"warning: no @pact functions using {lf} were found in {', '.join(modules)}"
+        )
+    if failed:
+        print(
+            f"\n{len(failed)} function(s) differ from {lf}. Import them locally, "
+            "review with 'toolpact diff', then 'toolpact accept'."
         )
         sys.exit(1)
 
