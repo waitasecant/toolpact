@@ -96,25 +96,31 @@ Re-import — no error.
 
 ## CI Integration
 
-Add to your pipeline to block merges that silently break tool contracts:
+Add to your pipeline to block merges that silently break tool contracts. Pass the modules that define your tools with `--import` (repeatable):
 
 ```yaml
 # .github/workflows/ci.yml
 - name: Check tool schema contracts
-  run: toolpact check
+  run: toolpact check --import my_app.tools --import my_app.agents.search
 ```
 
-`toolpact check` exits 0 if all schemas match, exits 1 if any have pending changes:
+`toolpact check --import` imports those modules, compares every `@pact` function's current schema with `toolpact.lock`, and exits 1 if any differ. It never writes the lockfile, and import-time checks are suspended while it runs, so one changed tool doesn't hide the others:
 
 ```
-toolpact: checking 3 function(s) against toolpact.lock
+toolpact: checking 3 function(s) from my_app.tools against toolpact.lock
 
   v  get_weather          unchanged
   v  summarize            unchanged
   x  search               SCHEMA CHANGED (BREAKING)
+  [BREAKING]  parameter removed: query
+  [BREAKING]  parameter added: search_query
 
-1 function(s) have schema changes. Run 'toolpact diff' to review.
+1 function(s) differ from toolpact.lock. Import them locally, review with 'toolpact diff', then 'toolpact accept'.
 ```
+
+It also flags tools that aren't in the lockfile yet (`NEW`, fails), and lockfile entries that no imported module defines (`?`, a warning, because you may not have imported every module).
+
+> **Without `--import`**, `toolpact check` only reports changes that were recorded when your code was imported somewhere else (for example a local run). In a fresh CI checkout nothing has been imported, so it would pass even if a signature changed.
 
 ---
 
@@ -148,7 +154,8 @@ def search(query: str, max_results: int = 10, offset: int = 0) -> list[str]:
 ## CLI Reference
 
 ```bash
-toolpact check                  # exit 0 if all match, exit 1 if any changed
+toolpact check --import MODULE  # compare current code with the lockfile; exit 1 on any change (use in CI)
+toolpact check                  # report changes recorded by earlier imports only
 toolpact diff                   # show diff for all pending changes
 toolpact diff <fn_name>         # show diff for one function
 toolpact accept <fn_name>       # accept change, update lockfile
@@ -204,3 +211,14 @@ def my_tool(...): ...
 ```
 
 `mode="lazy"` is useful in notebooks and scripts where import-time failures are inconvenient. `mode="eager"` (default) is safer for production servers — fail fast before any request is served.
+
+
+---
+
+## Limitations
+
+- **Pydantic models, dataclasses and TypedDicts used as arguments aren't inspected.** Their schema is stored as `{}`, so renaming a field inside a model argument isn't detected. Supported: `str`, `int`, `float`, `bool`, `list[...]`, `dict`, `Literal[...]`, `Optional[...]` and unions of these.
+- **The schema is toolpact's own, generated from the signature.** It isn't the exact schema your SDK sends to the model (LangChain, OpenAI Agents, MCP and others generate their own), so SDK-specific details can change without toolpact noticing.
+- **The lockfile path is relative to the working directory** unless you pass an absolute `lockfile=`. Run your app and `toolpact check` from the project root, or a new lockfile is created elsewhere.
+- **Functions are identified by `__name__`.** Two tools named `search` in different modules share one lockfile entry and trigger a change on each other.
+- **In eager mode, the decorator writes the lockfile and can raise at import time**, including in production. Prefer `toolpact check --import` in CI to catch changes before deploy.
