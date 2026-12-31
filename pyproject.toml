@@ -1,6 +1,6 @@
 [project]
 name = "toolpact"
-version = "0.1.0"
+version = "0.1.1"
 description = "Schema lockfile for LLM tool contracts"
 authors = [
     {name = "Himanshu",email = "waitasecant@gmail.com"}
